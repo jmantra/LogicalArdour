@@ -340,8 +340,19 @@ local function import_midi_into_route(midi_path, route)
 	end
 end
 
-local function rename_melody_region(route, name)
-	if not route or route:isnil() or not name or name == "" then
+local function rename_midi_region(region, name)
+	if not region or (region.isnil and region:isnil()) then
+		return
+	end
+	local midi = region:to_midiregion()
+	if not midi or midi:isnil() then
+		return
+	end
+	midi:set_name(name)
+end
+
+local function rename_midi_regions_on_route(route, name)
+	if not route or route:isnil() then
 		return
 	end
 	local tr = route:to_track()
@@ -353,7 +364,31 @@ local function rename_melody_region(route, name)
 		return
 	end
 	for region in playlist:region_list():iter() do
-		region:set_name(name)
+		rename_midi_region(region, name)
+	end
+end
+
+-- do_import with ImportToTrack ignores the track argument and puts the file
+-- on the selected track. Rename that playlist, plus any selected MIDI region,
+-- so the region on the timeline is "Genre Key scale".
+local function rename_melody_region(route, name)
+	if not name or name == "" then
+		return
+	end
+	rename_midi_regions_on_route(route, name)
+	local sel = Editor:get_selection()
+	if not sel or sel:empty() then
+		return
+	end
+	if not sel.tracks:routelist():empty() then
+		for selected in sel.tracks:routelist():iter() do
+			rename_midi_regions_on_route(selected, name)
+		end
+	end
+	if not sel.regions:regionlist():empty() then
+		for region in sel.regions:regionlist():iter() do
+			rename_midi_region(region, name)
+		end
 	end
 end
 
@@ -394,19 +429,29 @@ local function melody_generator_program()
 	return "/opt/LogicalArdour/melody_generator"
 end
 
-local function generate_melody(template_path, track_name, open_soundfont)
-	print("You picked Melody Generator: " .. track_name)
+local function bassline_generator_program()
+	return "/opt/LogicalArdour/bassline_generator"
+end
+
+local function generate_melody(template_path, track_name, open_soundfont, program, title, browser_title)
+	program = program or melody_generator_program()
+	title = title or "Melody Generator"
+	local file_prefix = "melody"
+	if browser_title and browser_title ~= "" then
+		file_prefix = "bassline"
+	end
+	print("You picked " .. title .. ": " .. track_name)
 
 	local template_file = io.open(template_path, "r")
 	if not template_file then
-		LuaDialog.Message("Melody Generator", "Track template was not found:\n" .. template_path, LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+		LuaDialog.Message(title, "Track template was not found:\n" .. template_path, LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
 		return
 	end
 	template_file:close()
 
 	local route = add_track_from_template(template_path, track_name)
 	if not is_midi_route(route) then
-		LuaDialog.Message("Melody Generator", "Could not create a MIDI track from:\n" .. template_path, LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+		LuaDialog.Message(title, "Could not create a MIDI track from:\n" .. template_path, LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
 		return
 	end
 
@@ -432,97 +477,60 @@ local function generate_melody(template_path, track_name, open_soundfont)
 	end
 
 	local genres_path = "/opt/LogicalArdour/genres.json"
-	local genres_file = io.open(genres_path, "r")
-	if not genres_file then
-		print("Could not open " .. genres_path)
-		LuaDialog.Message("Melody Generator", "Could not open " .. genres_path, LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+	local browser = "/opt/LogicalArdour/genre-browser"
+	local browser_file = io.open(browser, "rb")
+	if not browser_file then
+		LuaDialog.Message(title, "Could not start the genre browser:\n" .. browser, LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
 		open_font()
 		return
 	end
-	local genres_content = genres_file:read("*a")
-	genres_file:close()
-
-	local genre_values = {}
-	local genre_by_index = {}
-	local genre_name_by_index = {}
-	local genre_index = 0
-	local default_genre = nil
-	for id, name in genres_content:gmatch('"id"%s*:%s*"([^"]+)"%s*,%s*"displayName"%s*:%s*"([^"]+)"') do
-		genre_index = genre_index + 1
-		genre_values[name] = genre_index
-		genre_by_index[genre_index] = id
-		genre_name_by_index[genre_index] = name
-		if not default_genre then
-			default_genre = name
-		end
-		if name == "Pop" then
-			default_genre = name
-		end
+	browser_file:close()
+	local current_key = (file_content or ""):gsub("%s+$", "")
+	local command = string.format(
+		"%q --genres %q --current-key %q",
+		browser,
+		genres_path,
+		current_key
+	)
+	if browser_title and browser_title ~= "" then
+		command = string.format("%s --title %q", command, browser_title)
 	end
-	if genre_index == 0 then
-		LuaDialog.Message("Melody Generator", "No genres found in " .. genres_path, LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+	local handle = io.popen(command)
+	local picked = ""
+	if handle then
+		picked = handle:read("*a") or ""
+		handle:close()
+	else
+		LuaDialog.Message(title, "Could not start the genre browser:\n" .. browser, LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
 		open_font()
 		return
 	end
-
-	local scurrent_key_option = "Set to current project key: " .. file_content
-	local sdialog_options = {
-		{
-			type = "dropdown",
-			key = "target_key",
-			title = "Choose the key you want the session player to follow",
-			values = {
-				["C"] = 1, ["C#"] = 2, ["Db"] = 3, ["D"] = 4, ["D#"] = 5, ["Eb"] = 6,
-				["E"] = 7, ["F"] = 8, ["F#"] = 9, ["Gb"] = 10, ["G"] = 11, ["G#"] = 12, ["Ab"] = 13,
-				["A"] = 14, ["A#"] = 15, ["Bb"] = 16, ["B"] = 17,
-				["Am"] = 18, ["A#m"] = 19, ["Bbm"] = 20, ["Bm"] = 21, ["Cm"] = 22,
-				["C#m"] = 23, ["Dbm"] = 24, ["Dm"] = 25, ["D#m"] = 26, ["Ebm"] = 27,
-				["Em"] = 28, ["Fm"] = 29, ["F#m"] = 30, ["Gbm"] = 31, ["Gm"] = 32, ["G#m"] = 33, ["Abm"] = 34,
-				[scurrent_key_option] = 35,
-				["Do not change key"] = 36
-			},
-			default = scurrent_key_option
-		},
-		{
-			type = "dropdown",
-			key = "genre",
-			title = "Genre",
-			values = genre_values,
-			default = default_genre
-		},
-		{
-			type = "entry",
-			key = "bars",
-			title = "Number of bars",
-			default = "4"
-		}
-	}
-
-	local reverse_lookup = {}
-	for skey, value in pairs(sdialog_options[1].values) do
-		reverse_lookup[value] = skey
-	end
-
-	local sod = LuaDialog.Dialog("Choose Target Key", sdialog_options)
-	local srv = sod:run()
-
-	if not srv then
+	if picked == "" then
 		print("Dialog was canceled.")
 		open_font()
 		return
 	end
 
-	local selected_key_value = srv["target_key"]
-	local skey = reverse_lookup[selected_key_value]
-	local scale = ""
+	local genre_id, genre_name, skey, bars_text = picked:match("^([^\r\n]*)\r?\n([^\r\n]*)\r?\n([^\r\n]*)\r?\n([^\r\n]*)")
+	if not genre_id or genre_id == "" or not genre_name or genre_name == "" or not skey or skey == "" then
+		LuaDialog.Message(title, "The genre browser did not return a genre.", LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+		open_font()
+		return
+	end
 
-	if selected_key_value == 35 then
+	local scale = ""
+	if skey:match("^Set to current project key:") then
 		if file_content:match("No key set") then
 			print("No key is set in the file. Exiting the script.")
 			open_font()
 			return
 		end
 		skey = file_content:match("^%a#?b?m?")
+	end
+	if not skey or skey == "" then
+		LuaDialog.Message(title, "No key selected.", LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+		open_font()
+		return
 	end
 
 	if skey:find("m") then
@@ -540,18 +548,9 @@ local function generate_melody(template_path, track_name, open_soundfont)
 	print("Key without 'm': " .. skey)
 	local desired_key = skey
 
-	local genre_choice = tonumber(srv["genre"]) or srv["genre"]
-	local genre_id = genre_by_index[genre_choice]
-	local genre_name = genre_name_by_index[genre_choice]
-	if not genre_id then
-		LuaDialog.Message("Melody Generator", "No genre selected.", LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
-		open_font()
-		return
-	end
-
-	local bar_count = tonumber(srv["bars"])
+	local bar_count = tonumber(bars_text)
 	if not bar_count or bar_count < 1 or bar_count ~= math.floor(bar_count) then
-		LuaDialog.Message("Melody Generator", "Number of bars must be a whole number of at least 1.", LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+		LuaDialog.Message(title, "Number of bars must be a whole number of at least 1.", LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
 		open_font()
 		return
 	end
@@ -562,10 +561,10 @@ local function generate_melody(template_path, track_name, open_soundfont)
 	local tempo = tm:tempo_at(Temporal.timepos_t(0))
 	local bpm = math.floor(tempo:note_types_per_minute() + 0.5)
 
-	local filepath = "/tmp/melody" .. desired_key .. scale .. ".mid"
+	local filepath = "/tmp/" .. file_prefix .. desired_key .. scale .. ".mid"
 	local quotedfilepath = '"' .. filepath .. '"'
 
-	local command = melody_generator_program() .. " --key \""
+	local command = program .. " --key \""
 		.. desired_key .. "\" --scale " .. scale .. " --genre \"" .. genre_id
 		.. "\" --bars " .. bar_count .. " --tempo " .. bpm
 		.. " --output " .. quotedfilepath
@@ -586,7 +585,7 @@ local function generate_melody(template_path, track_name, open_soundfont)
 
 	route = find_newest_midi_route(track_name) or route
 	if not select_route_when_ready(route) then
-		LuaDialog.Message("Melody Generator", "Could not select " .. route:name() .. " to import the melody.", LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+		LuaDialog.Message(title, "Could not select " .. route:name() .. " to import the " .. file_prefix .. ".", LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
 		os.execute("rm -rf " .. quotedfilepath)
 		return
 	end
@@ -601,117 +600,10 @@ end
 	local od = LuaDialog.Dialog ("Choose Track", dialog_options)
 	local rv = od:run()
 
-	    	if rv and rv["dropdown"] == "bassline_gen" then
-		print("You picked Bassline Generator")
-		-- Replace the path below with the path to your track template
-
-
-		local template_path = full_path .. "/Bassline.template"
-
-		-- Replace "Track Name" with the name you want for your new track
-		local track_name = "Bassline"
-
-		add_track_from_template(template_path, track_name)
-local sespath = Session:path()
-local key_file_path = sespath .. "/key.txt"
-
--- Read the contents of the key.txt file
-local file = io.open(key_file_path, "r") -- Open the file in read mode
-local file_content = "No key set" -- Default value if the file cannot be read
-
-if file then
-    file_content = file:read("*a") -- Read the entire content of the file
-    file:close() -- Close the file
-else
-    print("Warning: Could not open file for reading at " .. key_file_path)
-end
-
-local scurrent_key_option = "Set to current project key: " .. file_content
-local sdialog_options = {
-  {
-    type = "dropdown",
-    key = "target_key",
-    title = "Choose the key you want the session player to follow",
-    values = {
-      ["C"] = 1, ["C#"] = 2, ["Db"] = 3, ["D"] = 4, ["D#"] = 5, ["Eb"] = 6,
-      ["E"] = 7, ["F"] = 8, ["F#"] = 9, ["Gb"] = 10, ["G"] = 11, ["G#"] = 12, ["Ab"] = 13,
-      ["A"] = 14, ["A#"] = 15, ["Bb"] = 16, ["B"] = 17,
-      ["Am"] = 18, ["A#m"] = 19, ["Bbm"] = 20, ["Bm"] = 21, ["Cm"] = 22,
-      ["C#m"] = 23, ["Dbm"] = 24, ["Dm"] = 25, ["D#m"] = 26, ["Ebm"] = 27,
-      ["Em"] = 28, ["Fm"] = 29, ["F#m"] = 30, ["Gbm"] = 31, ["Gm"] = 32, ["G#m"] = 33, ["Abm"] = 34,
-      [scurrent_key_option] = 35,
-      ["Do not change key"] = 36
-    },
-    default = scurrent_key_option
-  }
-}
-
-local reverse_lookup = {}
-for skey, value in pairs(sdialog_options[1].values) do
-  reverse_lookup[value] = skey
-end
-
--- Create and run the dialog
-local sod = LuaDialog.Dialog("Choose Target Key", sdialog_options)
-local srv = sod:run()
-
--- Exit if dialog is canceled
-if not srv then
-  print("Dialog was canceled.")
-  return
-end
-
-local selected_key_value = srv["target_key"]
-local skey = reverse_lookup[selected_key_value] -- Get the key name from the value
-local scale = ""
-
--- Handle "Set to current project key"
-if selected_key_value == 35 then
-  if file_content:match("No key set") then
-    print("No key is set in the file. Exiting the script.")
-    return -- Exit the script
-  end
-  skey = file_content:match("^%a#?b?m?") -- Extract the key
-end
-
--- Determine scale (major or minor)
-if skey:find("m") then
-  scale = "minor"
-else
-  scale = "major"
-end
-
---scale = scale:sub(1, 1):upper() .. scale:sub(2)
-
--- Print the result
-print("Key: " .. skey .. " Scale: " .. scale)
-
-if skey:sub(-1) == "m" then
-  skey = skey:sub(1, -2) -- Extract everything except the last character
-end
-
--- Print the result
-print("Key without 'm': " .. skey)
--- Define the key to search for
- desired_key = skey -- Change this to the desired key (e.g., "A", "Ab", "A#")
-
-
-
-    local filepath = "/tmp/bassline"..desired_key..scale..".mid"
-
-
-local quotedfilepath = '"' .. filepath .. '"'
-
-local command = "/opt/LogicalArdour/bassline_generator " .. desired_key.." "..scale.." 4 --output "..quotedfilepath
-
-os.execute(command)
-
-import_midi_into_track(filepath, track_name)
-
-			local delete_file = "rm -rf "..filepath
-
-os.execute(delete_file)
-end
+	if rv and rv["dropdown"] == "bassline_gen" then
+		generate_melody(full_path .. "/Bassline.template", "Bassline", false, bassline_generator_program(), "Bassline Generator", "Bassline Genre")
+		return
+	end
 
 	if rv and rv["dropdown"] == "flumelody" then
 		generate_melody(full_path .. "/Fluid.template", "Ace Fluid Synth", true)

@@ -3,7 +3,7 @@
 	name = "Generate new bassline",
 	author      = "Justin Ehrlichman",
 description = [[
-Remove currently selected region and generate new bassline
+Ask for a genre, then replace the selected MIDI region with a generated bassline
 ]]
 }
 
@@ -59,57 +59,35 @@ end
 
 function factory () return function (signal, ...)
 
--- Get the current editor selection
 local selection = Editor:get_selection()
 local region_list = selection.regions:regionlist()
 
 if region_list:empty() then
-  LuaDialog.Message("Remove MIDI Regions",
+  LuaDialog.Message("Bassline Generator",
                     "No regions are currently selected.",
                     LuaDialog.MessageType.Warning,
                     LuaDialog.ButtonType.Ok):run()
   return
 end
 
--- Begin an undoable operation
-Session:begin_reversible_command("Remove selected MIDI region(s)")
-local removed = false
 local to_remove = {}
 local last_route_name = nil
 
--- Collect all MIDI regions in the selection
 for region in region_list:iter() do
   if not region:to_midiregion():isnil() then
     table.insert(to_remove, region)
+    last_route_name = region:playlist():name()
   end
 end
 
--- If no MIDI regions found, abort the operation
 if #to_remove == 0 then
-  LuaDialog.Message("Remove MIDI Regions",
+  LuaDialog.Message("Bassline Generator",
                     "No MIDI regions among the selected items.",
                     LuaDialog.MessageType.Warning,
                     LuaDialog.ButtonType.Ok):run()
-  Session:abort_reversible_command()
   return
 end
 
--- Remove each selected MIDI region from its playlist
-for _, region in ipairs(to_remove) do
-  last_route_name = region:playlist():name()
-  print("Removing region from:", last_route_name)
-  region:playlist():remove_region(region)
-  removed = true
-end
-
--- Finalize the undo command
-if removed then
-  Session:commit_reversible_command(nil)
-else
-  Session:abort_reversible_command()
-end
-
--- Find the route from which the last region was removed
 local target_route = nil
 for r in Session:get_routes():iter() do
   if r:name() == last_route_name then
@@ -124,128 +102,150 @@ else
   print("Track '" .. (last_route_name or "nil") .. "' not found")
 end
 
-local user_config_directory = ARDOUR.user_config_directory(-1)
-
--- Define the subdirectory you want to concatenate
-local subdir = "route_templates"
-
--- Concatenate the config directory with the subdirectory
-local full_path = user_config_directory .. "/" .. subdir
-
-
-
-
-
-	local template_path = full_path .. "/Bassline.template"
-
-
-
-
 local sespath = Session:path()
 local key_file_path = sespath .. "/key.txt"
-
--- Read the contents of the key.txt file
-local file = io.open(key_file_path, "r") -- Open the file in read mode
-local file_content = "No key set" -- Default value if the file cannot be read
-
+local file = io.open(key_file_path, "r")
+local file_content = "No key set"
 if file then
-    file_content = file:read("*a") -- Read the entire content of the file
-    file:close() -- Close the file
+  file_content = file:read("*a")
+  file:close()
 else
-    print("Warning: Could not open file for reading at " .. key_file_path)
+  print("Warning: Could not open file for reading at " .. key_file_path)
 end
 
-local scurrent_key_option = "Set to current project key: " .. file_content
-local sdialog_options = {
-  {
-    type = "dropdown",
-    key = "target_key",
-    title = "Choose the key you want the session player to follow",
-    values = {
-      ["C"] = 1, ["C#"] = 2, ["Db"] = 3, ["D"] = 4, ["D#"] = 5, ["Eb"] = 6,
-      ["E"] = 7, ["F"] = 8, ["F#"] = 9, ["Gb"] = 10, ["G"] = 11, ["G#"] = 12, ["Ab"] = 13,
-      ["A"] = 14, ["A#"] = 15, ["Bb"] = 16, ["B"] = 17,
-      ["Am"] = 18, ["A#m"] = 19, ["Bbm"] = 20, ["Bm"] = 21, ["Cm"] = 22,
-      ["C#m"] = 23, ["Dbm"] = 24, ["Dm"] = 25, ["D#m"] = 26, ["Ebm"] = 27,
-      ["Em"] = 28, ["Fm"] = 29, ["F#m"] = 30, ["Gbm"] = 31, ["Gm"] = 32, ["G#m"] = 33, ["Abm"] = 34,
-      [scurrent_key_option] = 35,
-      ["Do not change key"] = 36
-    },
-    default = scurrent_key_option
-  }
-}
-
-local reverse_lookup = {}
-for skey, value in pairs(sdialog_options[1].values) do
-  reverse_lookup[value] = skey
+local genres_path = "/opt/LogicalArdour/genres.json"
+local browser = "/opt/LogicalArdour/genre-browser"
+local browser_file = io.open(browser, "rb")
+if not browser_file then
+  LuaDialog.Message("Bassline Generator", "Could not start the genre browser:\n" .. browser, LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+  return
 end
+browser_file:close()
 
--- Create and run the dialog
-local sod = LuaDialog.Dialog("Choose Target Key", sdialog_options)
-local srv = sod:run()
-
--- Exit if dialog is canceled
-if not srv then
+local current_key = (file_content or ""):gsub("%s+$", "")
+local command = string.format(
+  "%q --genres %q --current-key %q --title %q",
+  browser,
+  genres_path,
+  current_key,
+  "Bassline Genre"
+)
+local handle = io.popen(command)
+local picked = ""
+if handle then
+  picked = handle:read("*a") or ""
+  handle:close()
+else
+  LuaDialog.Message("Bassline Generator", "Could not start the genre browser:\n" .. browser, LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+  return
+end
+if picked == "" then
   print("Dialog was canceled.")
   return
 end
 
-local selected_key_value = srv["target_key"]
-local skey = reverse_lookup[selected_key_value] -- Get the key name from the value
-local scale = ""
-
--- Handle "Set to current project key"
-if selected_key_value == 35 then
-  if file_content:match("No key set") then
-    print("No key is set in the file. Exiting the script.")
-    return -- Exit the script
-  end
-  skey = file_content:match("^%a#?b?m?") -- Extract the key
+local genre_id, genre_name, skey, bars_text = picked:match("^([^\r\n]*)\r?\n([^\r\n]*)\r?\n([^\r\n]*)\r?\n([^\r\n]*)")
+if not genre_id or genre_id == "" or not genre_name or genre_name == "" or not skey or skey == "" then
+  LuaDialog.Message("Bassline Generator", "The genre browser did not return a genre.", LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+  return
 end
 
--- Determine scale (major or minor)
+local scale = ""
+if skey:match("^Set to current project key:") then
+  if file_content:match("No key set") then
+    print("No key is set in the file. Exiting the script.")
+    return
+  end
+  skey = file_content:match("^%a#?b?m?")
+end
+if not skey or skey == "" then
+  LuaDialog.Message("Bassline Generator", "No key selected.", LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+  return
+end
+
 if skey:find("m") then
   scale = "minor"
 else
   scale = "major"
 end
 
---scale = scale:sub(1, 1):upper() .. scale:sub(2)
-
--- Print the result
 print("Key: " .. skey .. " Scale: " .. scale)
 
 if skey:sub(-1) == "m" then
-  skey = skey:sub(1, -2) -- Extract everything except the last character
+  skey = skey:sub(1, -2)
 end
 
--- Print the result
 print("Key without 'm': " .. skey)
--- Define the key to search for
- desired_key = skey -- Change this to the desired key (e.g., "A", "Ab", "A#")
+local desired_key = skey
 
+local bar_count = tonumber(bars_text)
+if not bar_count or bar_count < 1 or bar_count ~= math.floor(bar_count) then
+  LuaDialog.Message("Bassline Generator", "Number of bars must be a whole number of at least 1.", LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+  return
+end
+bar_count = math.floor(bar_count)
+print("Genre: " .. genre_id .. " Bars: " .. bar_count)
 
+local tm = Temporal.TempoMap.read()
+local tempo = tm:tempo_at(Temporal.timepos_t(0))
+local bpm = math.floor(tempo:note_types_per_minute() + 0.5)
 
-    local filepath = "/tmp/bassline"..desired_key..scale..".mid"
-
-
+local filepath = "/tmp/bassline" .. desired_key .. scale .. ".mid"
 local quotedfilepath = '"' .. filepath .. '"'
+local command = "/opt/LogicalArdour/bassline_generator --key \""
+  .. desired_key .. "\" --scale " .. scale .. " --genre \"" .. genre_id
+  .. "\" --bars " .. bar_count .. " --tempo " .. bpm
+  .. " --output " .. quotedfilepath
 
-local command = "/opt/LogicalArdour/bassline_generator " .. desired_key.." "..scale.." 4 --output "..quotedfilepath
+local handle = io.popen(command .. " 2>&1")
+local output = ""
+if handle then
+  output = handle:read("*a") or ""
+  handle:close()
+else
+  os.execute(command)
+end
+if output ~= "" then
+  print(output)
+end
 
-os.execute(command)
+local midi_file = io.open(filepath, "rb")
+if not midi_file then
+  local detail = output
+  if detail == "" then
+    detail = "The bassline generator did not write a MIDI file."
+  end
+  LuaDialog.Message("Bassline Generator", detail, LuaDialog.MessageType.Error, LuaDialog.ButtonType.Close):run()
+  return
+end
+midi_file:close()
 
-local files = C.StringVector();
+Session:begin_reversible_command("Remove selected MIDI region(s)")
+local removed = false
+for _, region in ipairs(to_remove) do
+  print("Removing region from:", last_route_name)
+  region:playlist():remove_region(region)
+  removed = true
+end
+if removed then
+  Session:commit_reversible_command(nil)
+else
+  Session:abort_reversible_command()
+  os.remove(filepath)
+  return
+end
 
-	files:push_back(filepath)
+if target_route then
+  routeSelect(target_route, true, true)
+end
 
-	local pos = Temporal.timepos_t(0)
-	Editor:do_import (files,
-		Editing.ImportDistinctFiles, Editing.ImportToTrack, ARDOUR.SrcQuality.SrcBest,
-		ARDOUR.MidiTrackNameSource.SMFFileAndTrackName, ARDOUR.MidiTempoMapDisposition.SMFTempoIgnore,
-		pos, ARDOUR.PluginInfo(), ARDOUR.Track(), false)
+local files = C.StringVector()
+files:push_back(filepath)
+local pos = Temporal.timepos_t(0)
+Editor:do_import(files,
+  Editing.ImportDistinctFiles, Editing.ImportToTrack, ARDOUR.SrcQuality.SrcBest,
+  ARDOUR.MidiTrackNameSource.SMFFileAndTrackName, ARDOUR.MidiTempoMapDisposition.SMFTempoIgnore,
+  pos, ARDOUR.PluginInfo(), ARDOUR.Track(), false)
 
-			local delete_file = "rm -rf "..filepath
-
-os.execute(delete_file)
+os.remove(filepath)
 end end

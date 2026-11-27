@@ -3,12 +3,110 @@ ardour {
  name = "Instrument - Change Instrument Plugin",
  author      = "Justin Ehrlichman",
 description = [[
-Replace Instrument Plugin on currently selected track
+Replace Instrument Plugin on currently selected track, or shape a generated melody or bassline when a MIDI region is selected
 ]]
 }
 
 function factory () return function (signal, ...)
+
+ local function playlist_id(playlist)
+  if not playlist or (playlist.isnil and playlist:isnil()) then
+    return nil
+  end
+  local ok, text = pcall(function()
+    return playlist:id():to_s()
+  end)
+  if ok and text and text ~= "" then
+    return text
+  end
+  return nil
+ end
+
+ local function same_playlist(left, right)
+  local left_id = playlist_id(left)
+  local right_id = playlist_id(right)
+  if left_id and right_id then
+    return left_id == right_id
+  end
+  local ok, equal = pcall(function()
+    return left and right and not left:isnil() and not right:isnil() and left:name() == right:name()
+  end)
+  return ok and equal == true
+ end
+
+ local function route_for_region(region)
+  if not region or (region.isnil and region:isnil()) then
+    return nil
+  end
+  local playlist_ok, playlist = pcall(function()
+    return region:playlist()
+  end)
+  if not playlist_ok or not playlist or (playlist.isnil and playlist:isnil()) then
+    return nil
+  end
+  for route in Session:get_routes():iter() do
+    local track_ok, track = pcall(function()
+      return route:to_track()
+    end)
+    if track_ok and track and not track:isnil() then
+      local track_playlist_ok, track_playlist = pcall(function()
+        return track:playlist()
+      end)
+      if track_playlist_ok and same_playlist(track_playlist, playlist) then
+        return route
+      end
+    end
+  end
+  return nil
+ end
+
+ local function is_bass_route(route)
+  if not route or (route.isnil and route:isnil()) then
+    return false
+  end
+  local ok, comment = pcall(function()
+    return route:comment()
+  end)
+  if not ok or type(comment) ~= "string" then
+    return false
+  end
+  return comment:lower():find("bassline", 1, true) ~= nil
+ end
+
  local sel = Editor:get_selection ()
+
+ local count = 0
+ local is_midi_region = false
+
+ for r in sel.regions:regionlist():iter() do
+    count = count + 1
+    if r:to_midiregion():isnil() then
+     is_midi_region = false
+    else
+        is_midi_region = true
+    end
+ end
+
+ if count > 1 then
+    local md = LuaDialog.Message("Instrument", "Please select exactly 1 MIDI region", LuaDialog.MessageType.Info, LuaDialog.ButtonType.Close)
+    print(md:run())
+    md = nil
+    collectgarbage()
+    return
+ end
+
+ if is_midi_region == true then
+    local region = nil
+    for r in sel.regions:regionlist():iter() do
+      region = r
+    end
+    local slot = "script-18"
+    if is_bass_route(route_for_region(region)) then
+      slot = "script-19"
+    end
+    Editor:access_action("LuaAction", slot)
+    return
+ else
 
   -- Check if no track is selected
   if sel:empty() or sel.tracks:routelist():empty() then
@@ -375,6 +473,7 @@ if not track:isnil() then
 else
     print("Track '" .. correct_name .. "' not found")
 end end
+end
 end end
 
 

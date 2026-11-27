@@ -220,42 +220,44 @@ sudo cp -rf ladspa-rubberband.cat $folder
 sudo cp -rf ladspa-rubberband.so $folder
 
 
-sudo cp -rf samples/* /opt/LogicalArdour
+sudo cp -rf resources/* /opt/LogicalArdour
+
+chmod_opt_binaries
 
 sudo apt install libfuse3-3 libfuse3-dev libfuse2t64 -y
 wget https://jmantra.blob.core.windows.net/data/mscore
 sudo cp -rf mscore /opt/LogicalArdour
 sudo chmod 755 /opt/LogicalArdour/mscore
 
-folder="$HOME/.config/MuseScore"
+folder="$HOME/.config/LogicalArdour/Musescore"
 backup_or_create_folder "$folder"
 
-cp MuseScore3.ini $HOME/.config/MuseScore
-cp MuseScore2.ini $HOME/.config/MuseScore
+cp MuseScore3.ini $folder
+cp MuseScore2.ini $folder
 
 sudo mkdir -p /usr/local/lib/vst3
 
 
 
-sudo apt install -y libwebkit2gtk-4.1-dev libwebkit2gtk-4.1-0 cargo rustc pkg-config
-if [ -f score-editor/Cargo.toml ]; then
-  cargo build --release --no-default-features --manifest-path score-editor/Cargo.toml
-  sudo cp score-editor/target/release/score-editor /opt/LogicalArdour/score-editor
-  sudo chmod 755 /opt/LogicalArdour/score-editor
+
+if [ -f soundfont-browser/Cargo.toml ]; then
+  cargo build --release --bin genre-browser --manifest-path soundfont-browser/Cargo.toml
+  sudo cp soundfont-browser/target/release/genre-browser /opt/LogicalArdour/genre-browser
+  sudo chmod 755 /opt/LogicalArdour/genre-browser
 fi
 chmod_opt_binaries
 
-folder="$HOME/.config/LogicalArdour/ardour8"
+folder="$HOME/.config/LogicalArdour/ardour9"
 backup_or_create_folder "$folder"
 
 cp -rf ardour8/*  $folder
 
-folder="$HOME/.config/guitarix"
+folder="$HOME/.config/LogicalArdour/guitarix"
 backup_or_create_folder "$folder"
 
 cp -rf guitarix/*  $folder
 
-for file in $HOME/.config/LogicalArdour/ardour8/*; do
+for file in $HOME/.config/LogicalArdour/ardour9/*; do
     if [ -f "$file" ]; then
         awk -v home="$HOME" '{gsub("/home/justin", home); print}' "$file" > tmp && mv tmp "$file"
     fi
@@ -265,7 +267,7 @@ for file in $HOME/.config/LogicalArdour/ardour8/route_templates/*; do
         awk -v home="$HOME" '{gsub("/home/justin", home); print}' "$file" > tmp && mv tmp "$file"
     fi
 done
-for file in $HOME/.config/MuseScore/*; do
+for file in $HOME/.config/LogicalArdour/MuseScore/*; do
     if [ -f "$file" ]; then
         awk -v home="$HOME" '{gsub("/home/justin", home); print}' "$file" > tmp && mv tmp "$file"
     fi

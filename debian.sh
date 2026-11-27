@@ -227,6 +227,11 @@ if [ -f score-editor/Cargo.toml ]; then
   sudo cp score-editor/target/release/score-editor /opt/LogicalArdour/score-editor
   sudo chmod 755 /opt/LogicalArdour/score-editor
 fi
+if [ -f soundfont-browser/Cargo.toml ]; then
+  cargo build --release --bin genre-browser --manifest-path soundfont-browser/Cargo.toml
+  sudo cp soundfont-browser/target/release/genre-browser /opt/LogicalArdour/genre-browser
+  sudo chmod 755 /opt/LogicalArdour/genre-browser
+fi
 chmod_opt_binaries
 
 ardour_tree="ardour${ardour_major}"

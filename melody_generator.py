@@ -96,6 +96,10 @@ MINOR_PROGRESSIONS = (
 MELODY_CENTER = 72
 MELODY_LOW = 60
 MELODY_HIGH = 84
+# Ardour MusicalMode pitch classes. The root is added by the mode itself
+# (libs/ardour/scale.cc: Major/Ionian and Minor/Aeolian).
+MAJOR_SCALE = (0, 2, 4, 5, 7, 9, 11)
+MINOR_SCALE = (0, 2, 3, 5, 7, 8, 10)
 
 
 def load_mma_genre(name: str) -> Tuple[dict, dict]:
@@ -169,9 +173,13 @@ def chord_loop(key: str, scale: str, bars: int) -> Tuple[str, List[str]]:
 
 
 def write_mma_chart(path: str, tempo: int, key: str, scale: str, groove: str, bars: int) -> str:
-    """Write a groove-and-chords chart. Returns the KeySig line."""
+    """Write a groove-and-chords chart. Returns the KeySig line.
+
+    SeqSize comes after Groove. The groove restore sets a multi-bar sequence
+    whose later slots are fills, and SeqSize 1 keeps only the first pattern.
+    """
     keysig, chords = chord_loop(key, scale, bars)
-    lines = [f"Tempo {int(tempo)}", keysig, f"Groove {groove}", ""]
+    lines = [f"Tempo {int(tempo)}", keysig, f"Groove {groove}", "SeqSize 1", ""]
     lines.extend(f"{index} {chord}" for index, chord in enumerate(chords, start=1))
     lines.append("")
     with open(path, "w", encoding="utf-8") as handle:
@@ -236,7 +244,12 @@ def _octave_shift_toward_center(pitches: List[int]) -> int:
 
 
 def _parse_imported_tracks(data: bytes, path: str):
-    """Read MMA's file, dropping key signatures, program changes, and bank selects."""
+    """Read MMA's file, dropping key signatures and bank selects.
+
+    The first program change on a track is kept as a program event so bass
+    selection can tell a bass instrument from a guitar or piano. It is not
+    written back into the imported file.
+    """
     if data[:4] != b"MThd" or len(data) < 14:
         raise OSError(f"MMA did not write a MIDI header: {path}")
     header_len = int.from_bytes(data[4:8], "big")
@@ -282,6 +295,8 @@ def _parse_imported_tracks(data: bytes, path: str):
                 data1 = data[pos]
                 pos += 1
                 if (status & 0xF0) == 0xC0:
+                    if not any(event[0] == "program" for event in events):
+                        events.append(("program", 0, data1))
                     continue
                 events.append(("short", pending, status & 0xF0, data1))
             else:
@@ -297,12 +312,37 @@ def _parse_imported_tracks(data: bytes, path: str):
     return header_len, tracks
 
 
-def _place_note(pitch: int, shift: int, open_notes: dict, sounding: bool) -> int:
+def _scale_pitch_classes(key: str, scale: str) -> set:
+    """Pitch classes of Ardour's Major or Minor scale for this key."""
+    _keysig, tonic, _signature = mma_key_signature(key, scale)
+    root = PITCH_CLASS[tonic]
+    intervals = MINOR_SCALE if (scale or "").lower() == "minor" else MAJOR_SCALE
+    return {(root + step) % 12 for step in intervals}
+
+
+def _conform_pitch(pitch: int, allowed: set) -> int:
+    """Move an out-of-scale pitch to the nearest scale tone. A tie moves up."""
+    if not allowed or (pitch % 12) in allowed:
+        return pitch
+    for distance in range(1, 12):
+        higher = pitch + distance
+        lower = pitch - distance
+        higher_ok = (higher % 12) in allowed
+        lower_ok = (lower % 12) in allowed
+        if higher_ok:
+            return higher
+        if lower_ok:
+            return lower
+    return pitch
+
+
+def _place_note(pitch: int, shift: int, open_notes: dict, sounding: bool, allowed: set) -> int:
     """Pair a note-off with the pitch chosen for its note-on, then stay inside C4-C6."""
     stack = open_notes.get(pitch)
     if not sounding and stack:
         return stack.pop(0)
     placed = _fold_into_melody_range(pitch + shift * 12 + random.choice((-12, 0, 12)))
+    placed = _fold_into_melody_range(_conform_pitch(placed, allowed))
     if sounding:
         open_notes.setdefault(pitch, []).append(placed)
     return placed
@@ -380,6 +420,95 @@ def _select_melody_tracks(tracks):
     return [(name, events)]
 
 
+# GM acoustic bass through synth bass 2, plus contrabass.
+BASS_PROGRAMS = set(range(32, 40)) | {43}
+
+
+def _is_bass_track(name: str) -> bool:
+    """MMA splits each voice by pitch, so a bass line is Bass-40 or Walk-36."""
+    label = name.strip().lower()
+    return label.startswith("bass") or label.startswith("walk")
+
+
+def _track_program(events):
+    """The first program change on a track, or None when MMA wrote none."""
+    for event in events:
+        if event[0] == "program":
+            return event[2]
+    return None
+
+
+def _select_bass_tracks(tracks):
+    """Bass and Walk lines that use a bass instrument.
+
+    MMA also names guitars, pianos, and other comping voices Bass or Walk.
+    Those stay out. A root line and a walking line are both bass, so both
+    stay. When a groove has no bass-family program, only its lowest Bass or
+    Walk line is kept.
+    """
+    chosen = []
+    for name, events in tracks:
+        if _is_drum_track(name) or not _is_bass_track(name):
+            continue
+        stats = _note_stats(events)
+        if not stats:
+            continue
+        chosen.append((name, events, stats))
+    if not chosen:
+        return []
+    bass_voices = [
+        (name, events)
+        for name, events, _stats in chosen
+        if _track_program(events) in BASS_PROGRAMS
+    ]
+    if bass_voices:
+        return bass_voices
+    lowest = min(stats["median"] for _name, _events, stats in chosen)
+    return [
+        (name, events)
+        for name, events, stats in chosen
+        if stats["median"] == lowest
+    ]
+
+
+def _placed_bass_notes(events, end_tick: int):
+    """Note spans at the pitches and lengths MMA wrote.
+
+    A note that starts on or after the barline is dropped. A note that rings past
+    it is released on the barline. Chromatic approach tones are kept.
+    """
+    tick = 0
+    pending = {}
+    spans = []
+    for event in events:
+        tick += event[1]
+        if event[0] != "voice":
+            continue
+        kind = event[2] & 0xF0
+        if kind not in (0x80, 0x90):
+            continue
+        sounding = kind == 0x90 and event[4] > 0
+        pitch = event[3]
+        if sounding and tick >= end_tick:
+            continue
+        if sounding:
+            pending.setdefault(pitch, []).append((tick, kind, event[4]))
+            continue
+        started = pending.get(pitch)
+        if not started:
+            continue
+        start_tick, on_kind, velocity = started.pop(0)
+        off_tick = end_tick if tick > end_tick else tick
+        if off_tick <= start_tick:
+            off_tick = min(end_tick, start_tick + 1)
+        spans.append((start_tick, off_tick, on_kind, kind, pitch, velocity))
+    for started in pending.values():
+        for start_tick, on_kind, velocity in started:
+            if start_tick < end_tick:
+                spans.append((start_tick, end_tick, on_kind, 0x80, pitch, velocity))
+    return spans
+
+
 def _timed_meta(events, meta_types):
     tick = 0
     found = []
@@ -390,11 +519,16 @@ def _timed_meta(events, meta_types):
     return found
 
 
-def _placed_melody_notes(events, shift: int):
-    """Absolute-time notes, with each note-off following the pitch chosen for its note-on."""
+def _placed_melody_notes(events, shift: int, end_tick: int, allowed: set):
+    """Note spans. Each note-off uses the pitch chosen for its note-on.
+
+    A note that starts on or after the barline is dropped. A note that rings past
+    it is released on the barline. Pitches are moved onto the requested scale.
+    """
     tick = 0
     open_notes = {}
-    placed = []
+    pending = {}
+    spans = []
     for event in events:
         tick += event[1]
         if event[0] != "voice":
@@ -403,9 +537,78 @@ def _placed_melody_notes(events, shift: int):
         if kind not in (0x80, 0x90):
             continue
         sounding = kind == 0x90 and event[4] > 0
-        pitch = _place_note(event[3], shift, open_notes, sounding)
-        placed.append((tick, 1 if sounding else 0, kind, pitch, event[4] if sounding else 0))
-    return placed
+        original = event[3]
+        if sounding and tick >= end_tick:
+            open_notes.setdefault(original, []).append(None)
+            continue
+        pitch = _place_note(original, shift, open_notes, sounding, allowed)
+        if pitch is None:
+            continue
+        if sounding:
+            pending.setdefault(original, []).append((tick, kind, pitch, event[4]))
+            continue
+        started = pending.get(original)
+        if not started:
+            continue
+        start_tick, on_kind, on_pitch, velocity = started.pop(0)
+        off_tick = end_tick if tick > end_tick else tick
+        if off_tick <= start_tick:
+            off_tick = min(end_tick, start_tick + 1)
+        spans.append((start_tick, off_tick, on_kind, kind, on_pitch, velocity))
+    for started in pending.values():
+        for start_tick, on_kind, on_pitch, velocity in started:
+            if start_tick < end_tick:
+                spans.append((start_tick, end_tick, on_kind, 0x80, on_pitch, velocity))
+    return spans
+
+
+def _lengthen_spans(spans, end_tick: int, min_ticks: int):
+    """Hold each note for at least an eighth, without crossing the next onset or the barline."""
+    onsets = sorted({start for start, _end, _on, _off, _pitch, _velocity in spans})
+    lengthened = []
+    for start, end, on_kind, off_kind, pitch, velocity in spans:
+        next_onset = end_tick
+        for onset in onsets:
+            if onset > start:
+                next_onset = onset
+                break
+        new_end = min(end_tick, next_onset, max(end, start + min_ticks))
+        if new_end <= start:
+            new_end = end if end > start else min(end_tick, start + 1)
+        lengthened.append((start, new_end, on_kind, off_kind, pitch, velocity))
+    return lengthened
+
+
+def _midi_division(data: bytes) -> int:
+    """Ticks per quarter from the MIDI header. MMA writes 192."""
+    if len(data) < 14:
+        return 192
+    division = int.from_bytes(data[12:14], "big")
+    if division <= 0 or division >= 0x8000:
+        return 192
+    return division
+
+
+def _first_time_signature(tracks) -> Tuple[int, int]:
+    """Numerator and denominator from the earliest time-signature event."""
+    found = None
+    for _, events in tracks:
+        for tick, _meta_type, payload in _timed_meta(events, (0x58,)):
+            if len(payload) < 2 or payload[0] < 1 or payload[1] > 8:
+                continue
+            if found is None or tick < found[0]:
+                found = (tick, payload[0], 1 << payload[1])
+            break
+    if not found:
+        return 4, 4
+    return found[1], found[2]
+
+
+def _phrase_end_tick(data: bytes, tracks, bars: int) -> int:
+    """The tick where the requested number of bars ends."""
+    ppq = _midi_division(data)
+    numerator, denominator = _first_time_signature(tracks)
+    return bars * numerator * ppq * 4 // denominator
 
 
 def _write_single_track(header: bytearray, messages) -> bytes:
@@ -421,32 +624,54 @@ def _write_single_track(header: bytearray, messages) -> bytes:
     return bytes(header) + b"MTrk" + len(body).to_bytes(4, "big") + bytes(body)
 
 
-def normalize_imported_midi(path: str) -> None:
-    """Keep the melody line, lift it into C4-C6, and write it as one channel-1 track.
+def normalize_imported_midi(path: str, bars: int, key: str, scale: str, part: str = "melody") -> None:
+    """Write one channel-1 track and end it on the requested barline.
 
     MMA's groove is a drum part, a chord bed, and one or more bass lines, each
     in its own MIDI track. Ardour keeps those tracks inside the imported
     region and creates a new track for the next one when the region is dragged.
-    The chord bed and the low bass are left out, so this import is only the melody.
+
+    part "melody" keeps the melodic line, lifts it into C4-C6, snaps pitches to
+    Ardour's Major or Minor scale, and holds short notes for an eighth.
+    part "bass" keeps Bass and Walk lines played by a bass instrument, at the
+    pitches and lengths MMA wrote, including chromatic approach tones. Guitar,
+    piano, and other voices that MMA named Bass stay out.
     """
     with open(path, "rb") as handle:
         data = handle.read()
     header_len, tracks = _parse_imported_tracks(data, path)
-    melody_tracks = _select_melody_tracks(tracks)
-    pitches = [
-        event[3]
-        for _, events in melody_tracks
-        for event in events
-        if event[0] == "voice" and event[2] == 0x90 and event[4] > 0
-    ]
-    shift = _octave_shift_toward_center(pitches)
-    messages = [(0, b"\xFF\x03" + _write_varlen(6) + b"Melody")]
+    end_tick = _phrase_end_tick(data, tracks, bars)
+    if part == "bass":
+        selected = _select_bass_tracks(tracks)
+        spans = []
+        for _, events in selected:
+            spans.extend(_placed_bass_notes(events, end_tick))
+        if not spans:
+            raise ValueError("This genre's MMA groove has no bass or walk line")
+        track_name = b"Bass"
+    else:
+        allowed = _scale_pitch_classes(key, scale)
+        selected = _select_melody_tracks(tracks)
+        pitches = [
+            event[3]
+            for _, events in selected
+            for event in events
+            if event[0] == "voice" and event[2] == 0x90 and event[4] > 0
+        ]
+        shift = _octave_shift_toward_center(pitches)
+        spans = []
+        for _, events in selected:
+            spans.extend(_placed_melody_notes(events, shift, end_tick, allowed))
+        spans = _lengthen_spans(spans, end_tick, _midi_division(data) // 2)
+        track_name = b"Melody"
+    messages = [(0, b"\xFF\x03" + _write_varlen(len(track_name)) + track_name)]
     for _, events in tracks:
         for tick, meta_type, payload in _timed_meta(events, (0x51, 0x58)):
-            messages.append((tick, b"\xFF" + bytes([meta_type]) + _write_varlen(len(payload)) + payload))
-    for _, events in melody_tracks:
-        for tick, order, kind, pitch, velocity in _placed_melody_notes(events, shift):
-            messages.append((tick, bytes([kind, pitch, velocity]), order))
+            if tick <= end_tick:
+                messages.append((tick, b"\xFF" + bytes([meta_type]) + _write_varlen(len(payload)) + payload))
+    for start, end, on_kind, off_kind, pitch, velocity in spans:
+        messages.append((start, bytes([on_kind, pitch, velocity]), 1))
+        messages.append((end, bytes([off_kind, pitch, 0]), 0))
     # Note-offs share a tick with the next note-on and must be written first.
     timed = []
     for item in messages:
@@ -455,9 +680,9 @@ def normalize_imported_midi(path: str) -> None:
         else:
             tick, message = item
             order = -1
-        timed.append((tick, order, message))
+        if tick <= end_tick:
+            timed.append((tick, order, message))
     timed.sort(key=lambda item: (item[0], item[1]))
-    end_tick = timed[-1][0] if timed else 0
     timed.append((end_tick, 2, b"\xFF\x2F\x00"))
     header = bytearray(data[:8 + header_len])
     with open(path, "wb") as handle:
@@ -471,8 +696,13 @@ def generate_mma_accompaniment(
     bars: int,
     tempo: int,
     output_file: str,
+    part: str = "melody",
 ) -> str:
-    """Write a chart, run MMA, and return the major or minor scale name."""
+    """Write a chart, run MMA, and return the major or minor scale name.
+
+    part is "melody" or "bass". A failed export removes the MMA file so
+    the caller does not import the full arrangement.
+    """
     chart_scale = "minor" if (scale or "").lower() == "minor" else "major"
     handle = tempfile.NamedTemporaryFile(prefix="la-mma-", suffix=".mma", delete=False)
     chart_path = handle.name
@@ -480,7 +710,14 @@ def generate_mma_accompaniment(
     try:
         write_mma_chart(chart_path, tempo, key, chart_scale, groove, bars)
         run_mma(chart_path, output_file)
-        normalize_imported_midi(output_file)
+        try:
+            normalize_imported_midi(output_file, bars, key, chart_scale, part)
+        except Exception:
+            try:
+                os.remove(output_file)
+            except OSError:
+                pass
+            raise
     finally:
         try:
             os.remove(chart_path)

@@ -1,3 +1,0 @@
-[
-    ["Musiclab",         "Musiclab.gx"]
-]
